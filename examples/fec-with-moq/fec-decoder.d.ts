@@ -15,3 +15,11 @@ declare module 'fec-decoder/wire.ts' {
     codec: number; indexed: boolean; sizes: number[]; index: number | null; symbol: Uint8Array;
   };
 }
+declare module 'fec-decoder/coder.ts' {
+  export function coderFor(codec: number): {
+    encode(source: Uint8Array[], m: number): Uint8Array[];
+    recover(
+      k: number, source: Map<number, Uint8Array>, repair: Map<number, Uint8Array>,
+    ): { ok: true; value: Uint8Array[] } | { ok: false; reason: string };
+  };
+}
