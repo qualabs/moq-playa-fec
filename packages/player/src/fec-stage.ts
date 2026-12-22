@@ -409,7 +409,13 @@ export class FecStage {
   private decode(block: Block): void {
     const startMs = this.now();
     const t0 = performance.now();
-    const result = this.recover(block.k, block.source, block.repair);
+    let result: ReturnType<FecRecover>;
+    try {
+      result = this.recover(block.k, block.source, block.repair);
+    } catch (err) {
+      // symbols of inconsistent lengths from the network: a failure, as data that doesn't decode
+      result = { ok: false, reason: String(err) };
+    }
     const ms = performance.now() - t0;
     if (!result.ok) {
       block.failedAt = block.source.size + block.repair.size;

@@ -288,6 +288,47 @@ describe.skipIf(!HAVE_SWIF)('FecStage, codec 3 and the codec check', () => {
     expect(calls.recoverSymbols).toBe(1);
   });
 
+  it('codec 3: a repair symbol of the wrong length is a failed decode, not an exception; the block is given up at the deadline', () => {
+    let t = 1_000;
+    const out: MoqtObject[] = [];
+    const stage = new FecStage(SWIF_INFO, { decoder: swif, deliver: (o) => out.push(o), deadlineMs: 600, now: () => t, tickMs: 0 });
+    const b0 = swifBlock(blocks[0]!.objects.map(b64), 4), b1 = swifBlock(blocks[1]!.objects.map(b64), 4);
+    b0.source.forEach((p, j) => { if (j !== 3) stage.pushSource(datagram(0, j, p)); });
+    const short = b0.repair[0]!.subarray(0, b0.repair[0]!.length - 100);
+    expect(() => stage.pushRepair('rep1', datagram(0, 0, short))).not.toThrow();
+    expect(stage.stats.decodeFailures).toHaveLength(1);
+    b1.source.forEach((p, j) => stage.pushSource(datagram(0, 256 + j, p)));
+    t += 600;
+    expect(() => stage.tick()).not.toThrow();
+    expect(stage.stats.blocksAbandoned).toBe(1);
+  });
+
+  it('a codec 3 source symbol under a Reed-Solomon catalog is dropped too, with a decoder that has codec 3', () => {
+    const b = blocks[0]!;
+    const { stage } = setup(INFO, swif);
+    const relabel = (p: Uint8Array) => { const q = Uint8Array.from(p); q[0] = (q[0]! & 0x80) | 3; return q; };
+    stage.pushSource(datagram(0, 0, relabel(b64(b.source_objects[0]!))));
+    expect(stage.stats.wrongCodec).toBe(1);
+    expect(stage.stats.sourceSymbols).toBe(0);
+  });
+
+  it('codec 3: an INDEXED repair symbol is placed by its index and checked by its codec', () => {
+    const b = blocks[0]!;
+    const objects = b.objects.map(b64);
+    const sizes = objects.map((o) => o.length);
+    const symbols = layout.toSymbols(layout.layoutBlock(sizes), objects);
+    const repair = encodeSwif(symbols, 8);
+    const { stage, out } = setup(SWIF_INFO, swif);
+    symbols.forEach((s, j) => { if (j !== 4 && j !== 9) stage.pushSource(datagram(0, j, pack(sizes, s, 3))); });
+    // object ids 0 and 1 (positions in a rung), global repair indices 6 and 7 in the payload
+    stage.pushRepair('rep2', datagram(0, 0, pack(sizes, repair[6]!, 2, 6)));       // codec 2, INDEXED: dropped
+    expect(stage.stats.wrongCodec).toBe(1);
+    stage.pushRepair('rep2', datagram(0, 0, pack(sizes, repair[6]!, 3, 6)));
+    stage.pushRepair('rep2', datagram(0, 1, pack(sizes, repair[7]!, 3, 7)));
+    expect(stage.stats.blocksRecovered).toBe(1);
+    expect(data(out)).toHaveLength(12);
+  });
+
   it('a codec 2 symbol under a codec 3 catalog is dropped, source or repair', () => {
     const b = blocks[0]!;
     const { stage } = setup(SWIF_INFO, swif);
@@ -315,6 +356,9 @@ describe('parseFecInfo', () => {
       rungs: ['rep1', 'rep2', 'rep3'], rungFractions: [0.25, 0.25, 0.25], blocksPerGroup: 10, objectStride: 256,
     })).toEqual({ codec: 2, symbolSize: 1100, blockObjects: 12, blocksPerGroup: 10, objectStride: 256, rungs: ['rep1', 'rep2', 'rep3'] });
     expect(parseFecInfo({ scheme: 'rs-cauchy-gf256', rungs: [] })?.codec).toBe(2); // no codec: Reed-Solomon
+    // Reed-Solomon's acceptance is as before: any codec that is 2 as a number
+    expect(parseFecInfo({ scheme: 'rs-cauchy-gf256', codec: '2' })?.codec).toBe(2);
+    expect(parseFecInfo({ scheme: 'rs-cauchy-gf256', codec: null })?.codec).toBe(2);
   });
   it('reads a codec 3 (RFC 8681) catalog entry and exposes the codec', () => {
     expect(parseFecInfo({
