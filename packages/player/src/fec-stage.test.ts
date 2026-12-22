@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { MoqtObject, MoqtObjectData } from '@openmoq/transport';
 import { ObjectStatus, varint } from '@openmoq/transport';
-import { FecStage, parseFecInfo, type FecDecoder, type FecInfo } from './fec-stage.js';
+import { FecStage, fecRecover, parseFecInfo, type FecDecoder, type FecInfo } from './fec-stage.js';
 import { SubscriptionManager } from './subscription-manager.js';
 
 const SIBLINGS = ['fec-with-moq', 'fecing-with-moq']
@@ -29,7 +29,7 @@ interface Block { block: number; k: number; m: number; sizes: number[]; objects:
 const b64 = (s: string): Uint8Array => new Uint8Array(Buffer.from(s, 'base64'));
 
 /** As the publisher's catalog: a group is a 120-frame GOP, 10 blocks of 12 frames. */
-const INFO: FecInfo = { symbolSize: 1100, blockObjects: 12, blocksPerGroup: 10, objectStride: 256, rungs: ['rep1', 'rep2'] };
+const INFO: FecInfo = { codec: 2, symbolSize: 1100, blockObjects: 12, blocksPerGroup: 10, objectStride: 256, rungs: ['rep1', 'rep2'] };
 
 function datagram(group: number, object: number, payload: Uint8Array): MoqtObjectData {
   return {
@@ -175,17 +175,161 @@ describe.skipIf(!HAVE)('FecStage (real publisher vectors)', () => {
   });
 });
 
+const SWIF_VECTORS = resolve(SRC, '../test/swif-vectors.json');
+const HAVE_SWIF = HAVE && existsSync(resolve(SRC, 'coder.ts')) && existsSync(SWIF_VECTORS);
+
+/**
+ * Codec 3 (RFC 8681) and the codec check. The LOC frames are those of the Reed-Solomon vectors, encoded
+ * here with the decoder repository's codec 3 encoder, which its own tests check byte for byte against the
+ * vectors generated from the Python reference implementation (fecmoq; swif-vectors.json and
+ * swif-encoder-vectors.json, foucast/fec-with-moq 3d690a3). The non-MDS case is block 0 of the arm-B
+ * blocks of swif-vectors.json (k = 125): lost source symbols 91 and 123 don't decode with repair
+ * symbols 0 and 1, and do with 0, 1 and 2 (confirmed with the Python decoder).
+ */
+describe.skipIf(!HAVE_SWIF)('FecStage, codec 3 and the codec check', () => {
+  let rs: FecDecoder;
+  let swif: FecDecoder;
+  let blocks: Block[];
+  let pack: (sizes: number[], symbol: Uint8Array, codec: number, index?: number | null) => Uint8Array;
+  let parse: (p: Uint8Array) => { codec: number; sizes: number[]; index: number | null; symbol: Uint8Array };
+  let encodeSwif: (source: Uint8Array[], m: number) => Uint8Array[];
+  let layout: { layoutBlock(sizes: number[], s?: number): FecLayoutLike; toSymbols(l: FecLayoutLike, o: Uint8Array[]): Uint8Array[] };
+  let armB0: { sizes: number[]; objects: string[]; repair_objects: string[] };
+  const calls = { recoverSymbols: 0 };
+
+  interface FecLayoutLike { symbolSize: number; sizes: number[]; starts: number[]; k: number }
+
+  beforeAll(async () => {
+    const dec = await import('fec-decoder/decoder.ts');
+    const lay = await import('fec-decoder/layout.ts');
+    const wire = await import('fec-decoder/wire.ts');
+    const coder = await import('fec-decoder/coder.ts');
+    const sw = await import('fec-decoder/swif.ts');
+    const base = { parseRepairObject: wire.parseRepairObject, layoutBlock: lay.layoutBlock, symbolsForObject: lay.symbolsForObject };
+    const spy = ((k, s, r) => { calls.recoverSymbols++; return dec.recoverSymbols(k, s, r); }) as FecDecoder['recoverSymbols'];
+    rs = { ...base, recoverSymbols: spy } as FecDecoder;
+    swif = { ...base, recoverSymbols: spy, coderFor: coder.coderFor } as FecDecoder;
+    pack = wire.packRepairObject;
+    parse = wire.parseRepairObject;
+    encodeSwif = sw.encodeSwif;
+    layout = lay as never;
+    blocks = (JSON.parse(readFileSync(VECTORS, 'utf8')) as { blocks: Block[] }).blocks;
+    armB0 = (JSON.parse(readFileSync(SWIF_VECTORS, 'utf8')) as { blocks: (typeof armB0)[] }).blocks[2]!;
+  });
+
+  /** Block b's source and repair payloads under codec 3: the same symbols, encoded with RFC 8681. */
+  function swifBlock(objects: Uint8Array[], m: number) {
+    const sizes = objects.map((o) => o.length);
+    const symbols = layout.toSymbols(layout.layoutBlock(sizes), objects);
+    return { source: symbols.map((s) => pack(sizes, s, 3)), repair: encodeSwif(symbols, m).map((s) => pack(sizes, s, 3)) };
+  }
+
+  function setup(info: FecInfo, decoder: FecDecoder) {
+    const out: MoqtObject[] = [];
+    const stage = new FecStage(info, { decoder, deliver: (o) => out.push(o), now: () => 1_000, tickMs: 0 });
+    return { stage, out };
+  }
+
+  const data = (out: MoqtObject[]) => out.filter((o): o is MoqtObjectData => o.kind === 'data');
+  const SWIF_INFO: FecInfo = { ...INFO, codec: 3 };
+
+  it('codec 3: decodes lost source symbols with RFC 8681 repair, frames equal to the original LOC objects', () => {
+    const b = blocks[0]!;
+    const objects = b.objects.map(b64);
+    const { source, repair } = swifBlock(objects, 9);
+    const { stage, out } = setup(SWIF_INFO, swif);
+    calls.recoverSymbols = 0;
+    source.forEach((p, j) => { if (![0, 1, 2, 20].includes(j)) stage.pushSource(datagram(0, j, p)); });
+    [0, 3, 5, 8].forEach((j) => stage.pushRepair('rep1', datagram(0, j, repair[j]!)));
+    const frames = data(out);
+    expect(frames).toHaveLength(12);
+    frames.forEach((f, i) => {
+      const want = objects[i]!;
+      expect(Buffer.compare(f.payload, want.subarray(2 + ((want[0]! << 8) | want[1]!)))).toBe(0);
+    });
+    expect(stage.stats.blocksRecovered).toBe(1);
+    expect(stage.stats.wrongCodec).toBe(0);
+    expect(calls.recoverSymbols).toBe(0); // never the Reed-Solomon recovery
+  });
+
+  it('codec 3: as many symbols as k that do not decode wait for one more, without decoding again in between', () => {
+    const sizes = armB0.sizes;
+    const symbols = layout.toSymbols(layout.layoutBlock(sizes, 1100), armB0.objects.map(b64));
+    const info: FecInfo = { ...SWIF_INFO, blocksPerGroup: 1, blockObjects: sizes.length };
+    const { stage } = setup(info, swif);
+    symbols.forEach((s, j) => { if (j !== 91 && j !== 123) stage.pushSource(datagram(0, j, pack(sizes, s, 3))); });
+    const rep = (j: number) => datagram(0, j, b64(armB0.repair_objects[j]!));
+    stage.pushRepair('rep1', rep(0));
+    stage.pushRepair('rep1', rep(1));
+    expect(stage.stats.decodeFailures).toHaveLength(1);
+    expect(stage.stats.blocksRecovered).toBe(0);
+    stage.tick();
+    stage.tick();
+    expect(stage.stats.decodeFailures).toHaveLength(1); // no new decode without a new symbol
+    stage.pushRepair('rep1', rep(2));
+    expect(stage.stats.blocksRecovered).toBe(1);
+    expect(stage.stats.decodeCount).toBe(1);
+  });
+
+  it('a codec 3 symbol under a Reed-Solomon catalog is dropped, never given to the Reed-Solomon recovery', () => {
+    const b = blocks[0]!;
+    const { stage, out } = setup(INFO, rs);
+    calls.recoverSymbols = 0;
+    const relabel = (p: Uint8Array) => { const q = Uint8Array.from(p); q[0] = (q[0]! & 0x80) | 3; return q; };
+    b.source_objects.forEach((p, j) => { if (j > 2) stage.pushSource(datagram(0, j, b64(p))); });
+    [0, 1, 7].forEach((j) => stage.pushRepair('rep1', datagram(0, j, relabel(b64(b.repair_objects[j]!)))));
+    expect(stage.stats.wrongCodec).toBe(3);
+    expect(calls.recoverSymbols).toBe(0);
+    expect(stage.stats.blocksRecovered).toBe(0);
+    expect(data(out).length).toBeLessThan(12);
+    // the same symbols with their own codec decode
+    [0, 1, 7].forEach((j) => stage.pushRepair('rep1', datagram(0, j, b64(b.repair_objects[j]!))));
+    expect(stage.stats.blocksRecovered).toBe(1);
+    expect(calls.recoverSymbols).toBe(1);
+  });
+
+  it('a codec 2 symbol under a codec 3 catalog is dropped, source or repair', () => {
+    const b = blocks[0]!;
+    const { stage } = setup(SWIF_INFO, swif);
+    stage.pushSource(datagram(0, 0, b64(b.source_objects[0]!)));
+    stage.pushRepair('rep1', datagram(0, 0, b64(b.repair_objects[0]!)));
+    expect(stage.stats.wrongCodec).toBe(2);
+    expect(stage.stats.sourceSymbols).toBe(0);
+    expect(stage.stats.blocksSeen).toBe(0);
+    expect(parse(b64(b.source_objects[0]!)).codec).toBe(2);
+  });
+
+  it('a codec 3 catalog without a codec 3 recovery: no stage', () => {
+    expect(fecRecover(rs, 3)).toBeNull();
+    expect(fecRecover(swif, 3)).not.toBeNull();
+    expect(fecRecover(swif, 2)).toBe(swif.recoverSymbols);
+    expect(fecRecover(swif, 1)).toBeNull();
+    expect(() => setup(SWIF_INFO, rs)).toThrow(RangeError);
+  });
+});
+
 describe('parseFecInfo', () => {
   it('reads the publisher catalog entry', () => {
     expect(parseFecInfo({
       scheme: 'rs-cauchy-gf256', codec: 2, symbolSize: 1100, blockObjects: 12, blockSeconds: 0.2,
       rungs: ['rep1', 'rep2', 'rep3'], rungFractions: [0.25, 0.25, 0.25], blocksPerGroup: 10, objectStride: 256,
-    })).toEqual({ symbolSize: 1100, blockObjects: 12, blocksPerGroup: 10, objectStride: 256, rungs: ['rep1', 'rep2', 'rep3'] });
+    })).toEqual({ codec: 2, symbolSize: 1100, blockObjects: 12, blocksPerGroup: 10, objectStride: 256, rungs: ['rep1', 'rep2', 'rep3'] });
+    expect(parseFecInfo({ scheme: 'rs-cauchy-gf256', rungs: [] })?.codec).toBe(2); // no codec: Reed-Solomon
+  });
+  it('reads a codec 3 (RFC 8681) catalog entry and exposes the codec', () => {
+    expect(parseFecInfo({
+      scheme: 'rlc-gf256', codec: 3, symbolSize: 1100, blockObjects: 12, blockSeconds: 0.2,
+      rungs: ['rep1'], rungFractions: [0.15], blocksPerGroup: 10, objectStride: 256,
+    })).toEqual({ codec: 3, symbolSize: 1100, blockObjects: 12, blocksPerGroup: 10, objectStride: 256, rungs: ['rep1'] });
   });
   it('refuses anything else', () => {
     expect(parseFecInfo(undefined)).toBeNull();
     expect(parseFecInfo({ scheme: 'other' })).toBeNull();
     expect(parseFecInfo({ scheme: 'rs-cauchy-gf256', codec: 1 })).toBeNull(); // zfec: not this decoder
+    expect(parseFecInfo({ scheme: 'rs-cauchy-gf256', codec: 3 })).toBeNull();
+    expect(parseFecInfo({ scheme: 'rlc-gf256' })).toBeNull();                 // codec 3 must be stated
+    expect(parseFecInfo({ scheme: 'rlc-gf256', codec: 2 })).toBeNull();
+    expect(parseFecInfo({ scheme: 'rlc-gf256', codec: '3' })).toBeNull();
   });
 });
 

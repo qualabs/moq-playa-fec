@@ -55,7 +55,7 @@ import type { SupportReport } from './support.js';
 import { CatalogManager } from './catalog-manager.js';
 import { QualityController } from './quality-controller.js';
 import { SubscriptionManager, type TrackPackaging } from './subscription-manager.js';
-import { FecStage, parseFecInfo } from './fec-stage.js';
+import { FecStage, fecRecover, parseFecInfo } from './fec-stage.js';
 import { isMsePackaging, mediaTrackPackaging, usesMsePath } from './packaging.js';
 
 /** What a reconstructed LOCMAF chunk exposes beyond its CMAF bytes (frame path, event-only tracks). */
@@ -7993,6 +7993,10 @@ export class MoqtPlayer {
     if (!fec?.enabled || !sm || !conn) return;
     const info = parseFecInfo(track.extra?.['x-fec']);
     if (!info) return;
+    if (!fecRecover(fec.decoder, info.codec)) {
+      this.log.warn('[FEC] no decoder for codec %d of "%s": FEC off', info.codec, track.name);
+      return;
+    }
     this.fecStage?.release();
     const stage = new FecStage(info, {
       decoder: fec.decoder,
