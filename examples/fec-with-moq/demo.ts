@@ -34,6 +34,7 @@
 
 import { Player } from '@openmoq/playa';
 import type { FecStage } from '@openmoq/player';
+import { coderFor } from 'fec-decoder/coder.ts';
 import { recoverSymbols } from 'fec-decoder/decoder.ts';
 import { layoutBlock, symbolsForObject } from 'fec-decoder/layout.ts';
 import { parseRepairObject } from 'fec-decoder/wire.ts';
@@ -78,7 +79,7 @@ function main(): void {
           enabled: true,
           rungs,
           deadlineMs: Number(q.get('deadline') ?? 600),
-          decoder: { parseRepairObject, layoutBlock, symbolsForObject, recoverSymbols },
+          decoder: { parseRepairObject, layoutBlock, symbolsForObject, recoverSymbols, coderFor },
           onStage: (s: FecStage) => { stage = s; (window as any).fecStage = s; },
         },
       } : {}),
