@@ -144,10 +144,12 @@ export interface FecStats {
   framesReleased: number;
   framesDropped: number;
   framesDroppedToKey: number;
+  /** Distinct source symbols placed in a block (not those that don't parse, repeat, or arrive late). */
   sourceSymbols: number;
   /** Symbols dropped because their codec is not the catalog's; not counted as source or repair. */
   wrongCodec: number;
   sourceLost: number;
+  /** Every repair symbol that arrives, including those that don't parse. */
   repairSymbols: number;
   repairBytes: Record<string, number>;
   endOfGroups: number;
