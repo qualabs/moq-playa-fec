@@ -340,6 +340,22 @@ describe.skipIf(!HAVE_SWIF)('FecStage, codec 3 and the codec check', () => {
     expect(parse(b64(b.source_objects[0]!)).codec).toBe(2);
   });
 
+  it('a dropped wrong-codec repair symbol is counted only in wrongCodec, not in repairSymbols or repairBytes', () => {
+    const b = blocks[0]!;
+    const { stage } = setup(INFO, rs);
+    const relabel = (p: Uint8Array) => { const q = Uint8Array.from(p); q[0] = (q[0]! & 0x80) | 3; return q; };
+    stage.pushRepair('rep1', datagram(0, 0, relabel(b64(b.repair_objects[0]!))));
+    stage.pushRepair('rep2', datagram(0, 7, relabel(b64(b.repair_objects[7]!))));
+    expect(stage.stats.wrongCodec).toBe(2);
+    expect(stage.stats.repairSymbols).toBe(0);
+    expect(stage.stats.repairBytes).toEqual({});
+    stage.pushRepair('rep1', datagram(0, 0, b64(b.repair_objects[0]!)));
+    stage.pushRepair('rep1', datagram(0, 1, new Uint8Array([0])));
+    expect(stage.stats.repairSymbols).toBe(2); // a symbol that doesn't parse is still counted
+    expect(stage.stats.repairBytes).toEqual({ rep1: b64(b.repair_objects[0]!).byteLength + 1 });
+    expect(stage.stats.wrongCodec).toBe(2);
+  });
+
   it('a codec 3 catalog without a codec 3 recovery: no stage', () => {
     expect(fecRecover(rs, 3)).toBeNull();
     expect(fecRecover(swif, 3)).not.toBeNull();

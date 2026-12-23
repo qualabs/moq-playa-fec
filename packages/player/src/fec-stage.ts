@@ -145,7 +145,7 @@ export interface FecStats {
   framesDropped: number;
   framesDroppedToKey: number;
   sourceSymbols: number;
-  /** Symbols dropped because their codec is not the catalog's. */
+  /** Symbols dropped because their codec is not the catalog's; not counted as source or repair. */
   wrongCodec: number;
   sourceLost: number;
   repairSymbols: number;
@@ -160,6 +160,7 @@ export interface FecStats {
 }
 
 const LOG_CAP = 10_000;
+const WRONG_CODEC = Symbol('wrong codec');
 
 export class FecStage {
   readonly info: FecInfo;
@@ -224,7 +225,7 @@ export class FecStage {
     if (this._released || !obj.payload.byteLength) return;
     this.template = obj;
     const parsed = this.parse(obj);
-    if (!parsed) return;
+    if (!parsed || parsed === WRONG_CODEC) return;
     const [id, j] = this.locate(obj);
     const block = this.blockFor(id, parsed.sizes);
     if (!block) return;
@@ -239,9 +240,10 @@ export class FecStage {
   /** A repair-symbol Object of rung `rung`. */
   pushRepair(rung: string, obj: MoqtObjectData): void {
     if (this._released || !obj.payload.byteLength) return;
+    const parsed = this.parse(obj);
+    if (parsed === WRONG_CODEC) return;
     this.stats.repairSymbols++;
     this.stats.repairBytes[rung] = (this.stats.repairBytes[rung] ?? 0) + obj.payload.byteLength;
-    const parsed = this.parse(obj);
     if (!parsed) return;
     const [id, j] = this.locate(obj);
     const block = this.blockFor(id, parsed.sizes);
@@ -265,7 +267,8 @@ export class FecStage {
     }
   }
 
-  private parse(obj: MoqtObjectData): { sizes: number[]; index: number | null; symbol: Uint8Array } | null {
+  /** null: the symbol doesn't parse. WRONG_CODEC: its codec is not the catalog's. */
+  private parse(obj: MoqtObjectData): { sizes: number[]; index: number | null; symbol: Uint8Array } | null | typeof WRONG_CODEC {
     let parsed;
     try {
       parsed = this.decoder.parseRepairObject(obj.payload);
@@ -275,7 +278,7 @@ export class FecStage {
     }
     if (parsed.codec !== this.info.codec) {
       this.stats.wrongCodec++;
-      return null;
+      return WRONG_CODEC;
     }
     return parsed;
   }
